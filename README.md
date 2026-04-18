@@ -1,36 +1,65 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# manusnus
 
-## Getting Started
+An autonomous **computer-use AI agent** — a Manus-style system that sees a real Ubuntu desktop, reasons about what to do, and operates it in real time. The user watches the work happen live in their browser.
 
-First, run the development server:
+Built with:
+
+- **Next.js 14** (App Router) + TypeScript
+- **Tailwind CSS** (editorial, NOVERA-inspired aesthetic)
+- **Cerebras** LLM (`llama-4-scout-17b-16e-instruct` vision, `llama3.1-8b` text) via the OpenAI-compatible API
+- **E2B Desktop** — Firecracker microVM with a full Ubuntu + XFCE + Chrome + shell + filesystem
+- **Server-Sent Events** for live step streaming
+- **noVNC** for the live desktop feed in an `<iframe>`
+
+## What the agent can do
+
+The agent has a real tool set and can therefore handle arbitrary tasks:
+
+| Category | Actions |
+| --- | --- |
+| Mouse | `click`, `double_click`, `right_click` |
+| Keyboard | `type`, `press`, `key_combo` |
+| Page | `scroll`, `goto` (opens a URL in Chrome) |
+| Shell | `shell` — runs any bash command in the VM, returns stdout/stderr |
+| Files | `read_file`, `write_file` |
+| Control | `wait`, `done` |
+
+Each step flows as: **screenshot → Cerebras vision model → JSON action → execute → observe → repeat**. The user sees every reasoning card and the exact screenshot the agent saw in the transcript panel, and every cursor/keystroke/page load in the live desktop iframe.
+
+## Running locally
 
 ```bash
+npm install
+cp .env.local.example .env.local
+# fill in CEREBRAS_API_KEY and E2B_API_KEY
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+# open http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Deploy to Vercel
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+The repo ships a `vercel.json` that bumps the `/api/agent` serverless function to `maxDuration: 300` so long-running agent sessions complete.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. Import this repo in Vercel.
+2. Add `CEREBRAS_API_KEY` and `E2B_API_KEY` in **Settings → Environment Variables**.
+3. Deploy.
 
-## Learn More
+## Architecture
 
-To learn more about Next.js, take a look at the following resources:
+```
+Browser
+├── Chat panel        — Server-Sent Events from /api/agent
+└── Desktop <iframe>  — noVNC WebSocket from E2B
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Next.js backend
+├── /api/sandbox POST   → create E2B VM, launch Chrome, return stream URL
+├── /api/sandbox DELETE → kill VM
+└── /api/agent POST     → agent loop, streams events as SSE
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+E2B Firecracker microVM
+└── Ubuntu + XFCE + Chrome + shell + filesystem + x11vnc + noVNC
+```
 
-## Deploy on Vercel
+## Security
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Every session gets its own isolated microVM. The VM cannot reach your local machine, and session state is destroyed when the sandbox is killed. The VNC stream is auth-keyed per session.
