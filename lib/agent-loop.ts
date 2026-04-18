@@ -1,6 +1,11 @@
 import type { Sandbox } from "@e2b/desktop";
 import OpenAI from "openai";
-import { getCerebrasClient, CEREBRAS_MODEL } from "./cerebras";
+import {
+  getCerebrasClient,
+  CEREBRAS_MODEL,
+  getOpenAIVisionClient,
+  OPENAI_VISION_MODEL,
+} from "./cerebras";
 import { AGENT_SYSTEM_PROMPT } from "./prompts";
 import type { AgentAction, AgentEvent } from "./types";
 
@@ -68,6 +73,33 @@ function actionDetails(a: AgentAction): string {
 function truncate(s: string, n = MAX_OBSERVATION_CHARS): string {
   if (s.length <= n) return s;
   return s.slice(0, n) + `\n… [truncated ${s.length - n} chars]`;
+}
+
+/**
+ * Gathers a textual description of the desktop state for models that cannot
+ * see images. Uses standard X11 tooling (wmctrl / xdotool) which is preinstalled
+ * on the E2B desktop template. Best-effort — failures are swallowed.
+ */
+async function describeDesktop(desktop: Sandbox): Promise<string> {
+  const run = async (cmd: string): Promise<string> => {
+    try {
+      const r = await desktop.commands.run(cmd, { timeoutMs: 5_000 });
+      return (r.stdout ?? "").trim();
+    } catch {
+      return "";
+    }
+  };
+  const [windows, active, pointer] = await Promise.all([
+    run("wmctrl -l 2>/dev/null | head -n 20"),
+    run("xdotool getactivewindow getwindowname 2>/dev/null"),
+    run("xdotool getmouselocation 2>/dev/null"),
+  ]);
+  const parts: string[] = [];
+  if (active) parts.push(`Active window: ${active}`);
+  if (pointer) parts.push(`Pointer: ${pointer}`);
+  if (windows) parts.push(`Windows:\n${windows}`);
+  if (parts.length === 0) return "(desktop state unavailable)";
+  return parts.join("\n");
 }
 
 async function executeAction(
@@ -169,21 +201,73 @@ async function executeAction(
   }
 }
 
+interface LLMBinding {
+  client: OpenAI;
+  model: string;
+  provider: "openai" | "cerebras";
+}
+
+function selectLLM(): LLMBinding {
+  // Prefer OpenAI when an OPENAI_API_KEY is provided — it gives the agent
+  // real vision. Otherwise fall back to Cerebras (fast, but possibly text-only).
+  const openai = getOpenAIVisionClient();
+  if (openai) {
+    return { client: openai, model: OPENAI_VISION_MODEL, provider: "openai" };
+  }
+  return {
+    client: getCerebrasClient(),
+    model: CEREBRAS_MODEL,
+    provider: "cerebras",
+  };
+}
+
+function isVisionUnsupportedError(err: unknown): boolean {
+  const msg =
+    (err as { message?: string })?.message?.toLowerCase?.() ?? String(err).toLowerCase();
+  return (
+    msg.includes("image_url") ||
+    msg.includes("only 'text' content type") ||
+    msg.includes("wrong_api_format") ||
+    msg.includes("does not support image") ||
+    msg.includes("multimodal")
+  );
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const e = err as { status?: number; code?: string; message?: string };
+  const msg = (e?.message ?? "").toLowerCase();
+  return (
+    e?.status === 404 ||
+    e?.code === "model_not_found" ||
+    msg.includes("does not exist") ||
+    msg.includes("do not have access")
+  );
+}
+
 export async function* runAgentLoop(
   desktop: Sandbox,
   task: string
 ): AsyncGenerator<AgentEvent> {
+  let llm: LLMBinding;
+  try {
+    llm = selectLLM();
+  } catch (err) {
+    yield { type: "error", message: (err as Error).message };
+    return;
+  }
+
+  let vision = true; // becomes false after a vision-unsupported error
+
   yield {
     type: "system",
-    message: "Cloud desktop ready. Agent is looking at the screen.",
+    message: `Cloud desktop ready. Agent is online (${llm.provider}:${llm.model}).`,
   };
 
-  const client = getCerebrasClient();
   const history: ChatMessage[] = [
     { role: "system", content: AGENT_SYSTEM_PROMPT },
     {
       role: "user",
-      content: `TASK:\n${task}\n\nYou will now receive the first screenshot. Decide the first action.`,
+      content: `TASK:\n${task}\n\nYou will now receive the first desktop observation. Decide the first action.`,
     },
   ];
 
@@ -209,30 +293,70 @@ export async function* runAgentLoop(
       : "";
     pendingObservation = null;
 
-    history.push({
-      role: "user",
-      content: [
-        {
-          type: "text",
-          text: `${observationPreamble}Step ${step}. Attached screenshot is the current screen state (1280x720). Decide ONE next JSON action.`,
-        },
-        {
-          type: "image_url",
-          image_url: { url: `data:image/png;base64,${shot}` },
-        },
-      ],
-    });
+    // Build the user turn. If vision is available, attach the screenshot as
+    // image content. If not, attach a textual description of the desktop
+    // derived from wmctrl / xdotool so the model still has situational context.
+    let turn: ChatMessage;
+    if (vision) {
+      turn = {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `${observationPreamble}Step ${step}. Attached screenshot is the current screen state (1280x720). Decide ONE next JSON action.`,
+          },
+          {
+            type: "image_url",
+            image_url: { url: `data:image/png;base64,${shot}` },
+          },
+        ],
+      };
+    } else {
+      const desc = await describeDesktop(desktop);
+      turn = {
+        role: "user",
+        content:
+          `${observationPreamble}Step ${step}. Your model cannot see images; here is a textual description of the desktop (1280x720):\n` +
+          `${desc}\n\n` +
+          `Prefer "shell", "read_file", "write_file", and "goto" actions since you are operating blind. Decide ONE next JSON action.`,
+      };
+    }
+
+    history.push(turn);
 
     let raw = "";
     try {
-      const completion = await client.chat.completions.create({
-        model: CEREBRAS_MODEL,
+      const completion = await llm.client.chat.completions.create({
+        model: llm.model,
         temperature: 0.1,
         max_tokens: 400,
         messages: history,
       });
       raw = completion.choices[0]?.message?.content ?? "";
     } catch (err) {
+      if (vision && isVisionUnsupportedError(err)) {
+        // Model cannot handle images — drop the image turn and retry
+        // in text-only mode for the rest of the session.
+        vision = false;
+        history.pop();
+        step -= 1;
+        yield {
+          type: "system",
+          message: `Model \`${llm.model}\` does not support images. Switching to text-only desktop observations.`,
+        };
+        continue;
+      }
+      if (isModelNotFoundError(err)) {
+        yield {
+          type: "error",
+          message:
+            `Model \`${llm.model}\` is not accessible with the configured API key ` +
+            `(${llm.provider}). Set CEREBRAS_MODEL to a model your Cerebras plan supports ` +
+            `(e.g. "qwen-3-235b-a22b-instruct-2507" or "llama3.1-8b") or provide an ` +
+            `OPENAI_API_KEY to use OpenAI for vision.`,
+        };
+        return;
+      }
       yield {
         type: "error",
         message: `LLM request failed: ${(err as Error).message}`,
