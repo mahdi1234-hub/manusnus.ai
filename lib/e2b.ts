@@ -1,27 +1,22 @@
 import { Sandbox } from "@e2b/desktop";
 
-// In-memory session -> sandbox map. On serverless (Vercel) this resets
-// per cold start; that's acceptable for the reference implementation
-// and matches the architecture described in the design doc.
-const sessions = new Map<string, Sandbox>();
-
 export interface SandboxInfo {
   sandboxId: string;
   streamUrl: string;
 }
 
-export async function createSandbox(sessionId: string): Promise<SandboxInfo> {
+/**
+ * Create a fresh E2B desktop sandbox and start its livestream.
+ *
+ * The sandbox is NOT tracked in-memory on the server — on serverless platforms
+ * (Vercel) different API invocations land on different lambda containers, so
+ * an in-memory map would not survive the hop from `/api/sandbox` to `/api/agent`.
+ * Instead we return the E2B-provided `sandboxId`; callers pass it back to
+ * `/api/agent`, which re-attaches via `Sandbox.connect(sandboxId)`.
+ */
+export async function createSandbox(): Promise<SandboxInfo> {
   if (!process.env.E2B_API_KEY) {
     throw new Error("E2B_API_KEY is not set.");
-  }
-
-  const existing = sessions.get(sessionId);
-  if (existing) {
-    try {
-      await killSandbox(sessionId);
-    } catch {
-      /* ignore */
-    }
   }
 
   const desktop = await Sandbox.create({
@@ -34,8 +29,6 @@ export async function createSandbox(sessionId: string): Promise<SandboxInfo> {
   const authKey = desktop.stream.getAuthKey();
   const streamUrl = desktop.stream.getUrl({ authKey });
 
-  sessions.set(sessionId, desktop);
-
   // Best-effort: launch Chrome so the user has something to watch.
   // If this fails we still return the stream URL.
   try {
@@ -47,21 +40,20 @@ export async function createSandbox(sessionId: string): Promise<SandboxInfo> {
   return { sandboxId: desktop.sandboxId, streamUrl };
 }
 
-export function getSandbox(sessionId: string): Sandbox | undefined {
-  return sessions.get(sessionId);
+/**
+ * Reconnect to an existing sandbox by its E2B sandbox id. Safe to call from
+ * a different serverless invocation than the one that created the sandbox.
+ */
+export async function getSandbox(sandboxId: string): Promise<Sandbox> {
+  if (!process.env.E2B_API_KEY) {
+    throw new Error("E2B_API_KEY is not set.");
+  }
+  return await Sandbox.connect(sandboxId);
 }
 
-export async function killSandbox(sessionId: string): Promise<void> {
-  const desktop = sessions.get(sessionId);
-  if (!desktop) return;
-  sessions.delete(sessionId);
+export async function killSandbox(sandboxId: string): Promise<void> {
   try {
-    await desktop.stream.stop();
-  } catch {
-    /* ignore */
-  }
-  try {
-    await desktop.kill();
+    await Sandbox.kill(sandboxId);
   } catch {
     /* ignore */
   }

@@ -34,8 +34,10 @@ export function LogItem({ event }: { event: AgentEvent }) {
   if (event.type === "done") {
     return (
       <div className="border-l-2 border-emerald-600 pl-4 py-3 bg-emerald-50/40 rounded-sharp">
-        <div className="eyebrow !text-emerald-700">Complete</div>
-        <div className="text-sm text-ink mt-1">{event.message}</div>
+        <div className="eyebrow !text-emerald-700">Agent&apos;s answer</div>
+        <div className="text-sm text-ink mt-1 whitespace-pre-wrap break-words">
+          {event.message}
+        </div>
       </div>
     );
   }

@@ -15,24 +15,27 @@ function sseEncode(event: AgentEvent): Uint8Array {
 export async function POST(req: NextRequest) {
   const body = (await req.json().catch(() => ({}))) as {
     task?: string;
-    sessionId?: string;
+    sandboxId?: string;
   };
   const task = body.task?.trim();
-  const sessionId = body.sessionId?.trim();
+  const sandboxId = body.sandboxId?.trim();
 
-  if (!task || !sessionId) {
+  if (!task || !sandboxId) {
     return new Response(
-      JSON.stringify({ error: "task and sessionId are required" }),
+      JSON.stringify({ error: "task and sandboxId are required" }),
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
 
-  const desktop = getSandbox(sessionId);
-  if (!desktop) {
+  let desktop;
+  try {
+    desktop = await getSandbox(sandboxId);
+  } catch (err) {
     return new Response(
       JSON.stringify({
-        error:
-          "No active sandbox for this session. Create one via POST /api/sandbox first.",
+        error: `Could not connect to sandbox \`${sandboxId}\`: ${
+          (err as Error).message
+        }. Create a new one via POST /api/sandbox.`,
       }),
       { status: 400, headers: { "Content-Type": "application/json" } }
     );

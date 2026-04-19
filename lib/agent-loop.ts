@@ -390,7 +390,12 @@ export async function* runAgentLoop(
     };
 
     if (action.action === "done") {
-      yield { type: "done", step, message: action.reasoning || "Task completed." };
+      const finalAnswer =
+        (typeof action.message === "string" && action.message.trim()) ||
+        (typeof action.text === "string" && action.text.trim()) ||
+        action.reasoning ||
+        "Task completed.";
+      yield { type: "done", step, message: finalAnswer };
       return;
     }
 

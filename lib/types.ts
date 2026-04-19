@@ -33,6 +33,9 @@ export interface AgentAction {
   command?: string;
   // timing
   seconds?: number;
+  // done — natural-language answer to the user's task.
+  // When action === "done", this is surfaced as the agent's final reply.
+  message?: string;
   reasoning: string;
 }
 
