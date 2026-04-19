@@ -222,14 +222,27 @@ function selectLLM(): LLMBinding {
 }
 
 function isVisionUnsupportedError(err: unknown): boolean {
-  const msg =
-    (err as { message?: string })?.message?.toLowerCase?.() ?? String(err).toLowerCase();
+  const e = err as { status?: number; message?: string };
+  const msg = (e?.message ?? "").toLowerCase() || String(err).toLowerCase();
+  // Providers reject multimodal content with inconsistent error shapes
+  // (sometimes 400 with a clear message, sometimes 422 with no body at all).
+  // If we sent an image and the server came back with any 4xx that isn't
+  // 401/403/404, assume it's a vision-content rejection and fall back.
+  const isClient4xx =
+    typeof e?.status === "number" &&
+    e.status >= 400 &&
+    e.status < 500 &&
+    e.status !== 401 &&
+    e.status !== 403 &&
+    e.status !== 404;
   return (
     msg.includes("image_url") ||
     msg.includes("only 'text' content type") ||
     msg.includes("wrong_api_format") ||
     msg.includes("does not support image") ||
-    msg.includes("multimodal")
+    msg.includes("multimodal") ||
+    msg.includes("unsupported content") ||
+    isClient4xx
   );
 }
 
