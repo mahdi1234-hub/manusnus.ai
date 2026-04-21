@@ -33,13 +33,15 @@ ACTION SCHEMA (strict JSON — emit exactly one object):
   "path": string,                // read_file / write_file — absolute path
   "content": string,             // write_file — full file contents
   "seconds": number,             // wait — seconds (default 2)
+  "message": string,             // done ONLY — the final natural-language answer the user will see
   "reasoning": string            // ALWAYS required — ONE concise sentence
 }
 
 RULES:
 - Exactly ONE action per response.
 - Always include "reasoning".
-- When the task is fully complete return { "action": "done", "reasoning": "..." }.
+- When the task is fully complete, return { "action": "done", "message": "<your final reply to the user>", "reasoning": "..." }. The "message" MUST be a direct, human-readable answer to the user's original request (e.g. actual data they asked for, a summary of what you did, the URL you opened, the file path you wrote, etc.) — NEVER just "Task completed." or similar filler. If the user asked a question, the "message" IS the answer.
+- Only emit "done" once you have gathered enough information / performed enough actions to answer. Never emit "done" as your first action.
 - Prefer the FASTEST route to the goal. If a task is purely about files/data, use "shell" or "write_file" directly instead of clicking through a GUI.
 - Prefer "goto" with a full URL over clicking address bars when you need to navigate.
 - For web research, save structured findings into /home/user/notes.md and a final /home/user/report.md before declaring done.

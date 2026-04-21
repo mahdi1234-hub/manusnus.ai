@@ -44,6 +44,23 @@ The repo ships a `vercel.json` that bumps the `/api/agent` serverless function t
 2. Add `CEREBRAS_API_KEY` and `E2B_API_KEY` in **Settings → Environment Variables**.
 3. Deploy.
 
+### Model selection
+
+The agent uses one LLM to translate `screenshot → action`. It picks a provider at startup:
+
+- **OpenAI vision (preferred)** — if `OPENAI_API_KEY` is set, the agent uses
+  `OPENAI_VISION_MODEL` (default `gpt-4o-mini`) and sends real screenshots.
+- **Cerebras** — otherwise it uses `CEREBRAS_MODEL` (default
+  `qwen-3-235b-a22b-instruct-2507`). If your Cerebras plan includes a
+  multimodal model such as `llama-4-scout-17b-16e-instruct`, set
+  `CEREBRAS_MODEL` to that id and the agent will feed it screenshots too.
+
+If the selected Cerebras model does **not** accept images, the agent detects
+this on the first call and transparently switches to a text-only mode where
+each step sends a textual desktop description (active window, window list,
+pointer position) instead of the screenshot. The user still sees the raw
+screenshots in the transcript panel.
+
 ## Architecture
 
 ```

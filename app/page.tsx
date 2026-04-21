@@ -7,23 +7,15 @@ import { ChatPanel } from "@/components/ChatPanel";
 import { DesktopView } from "@/components/DesktopView";
 import type { AgentEvent, AgentStatus } from "@/lib/types";
 
-function makeSessionId(): string {
-  return `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-}
-
 export default function Home() {
   const [status, setStatus] = useState<AgentStatus>("idle");
   const [streamUrl, setStreamUrl] = useState<string>("");
   const [events, setEvents] = useState<AgentEvent[]>([]);
   const [activeTab, setActiveTab] = useState<"desktop" | "chat">("desktop");
 
-  const sessionIdRef = useRef<string>("");
+  const sandboxIdRef = useRef<string>("");
   const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    sessionIdRef.current = makeSessionId();
-  }, []);
 
   const cleanup = useCallback(async () => {
     try {
@@ -35,13 +27,14 @@ export default function Home() {
     abortRef.current?.abort();
     abortRef.current = null;
 
-    const sessionId = sessionIdRef.current;
-    if (sessionId) {
+    const sandboxId = sandboxIdRef.current;
+    if (sandboxId) {
+      sandboxIdRef.current = "";
       try {
         await fetch("/api/sandbox", {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId }),
+          body: JSON.stringify({ sandboxId }),
         });
       } catch {
         /* ignore */
@@ -57,12 +50,12 @@ export default function Home() {
 
   useEffect(() => {
     const onUnload = () => {
-      const sessionId = sessionIdRef.current;
-      if (!sessionId) return;
+      const sandboxId = sandboxIdRef.current;
+      if (!sandboxId) return;
       // Best-effort cleanup on tab close.
       navigator.sendBeacon?.(
         "/api/sandbox",
-        new Blob([JSON.stringify({ sessionId })], { type: "application/json" })
+        new Blob([JSON.stringify({ sandboxId })], { type: "application/json" })
       );
     };
     window.addEventListener("beforeunload", onUnload);
@@ -75,24 +68,27 @@ export default function Home() {
       setStatus("booting");
       setActiveTab("desktop");
 
-      // Rotate session id so every run is clean.
-      sessionIdRef.current = makeSessionId();
-      const sessionId = sessionIdRef.current;
+      // Clean up any previous sandbox before starting a new run.
+      await cleanup();
 
+      let sandboxId = "";
       try {
         const sbRes = await fetch("/api/sandbox", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId }),
+          body: JSON.stringify({}),
         });
         if (!sbRes.ok) {
           const err = await sbRes.json().catch(() => ({}));
           throw new Error(err.error || `sandbox creation failed (${sbRes.status})`);
         }
-        const { streamUrl: url } = (await sbRes.json()) as {
+        const created = (await sbRes.json()) as {
+          sandboxId: string;
           streamUrl: string;
         };
-        setStreamUrl(url);
+        sandboxId = created.sandboxId;
+        sandboxIdRef.current = created.sandboxId;
+        setStreamUrl(created.streamUrl);
       } catch (err) {
         setEvents((prev) => [
           ...prev,
@@ -111,7 +107,7 @@ export default function Home() {
         res = await fetch("/api/agent", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionId, task }),
+          body: JSON.stringify({ sandboxId, task }),
           signal: abort.signal,
         });
       } catch (err) {
@@ -172,7 +168,7 @@ export default function Home() {
         readerRef.current = null;
       }
     },
-    []
+    [cleanup]
   );
 
   const running = status === "booting" || status === "running";
@@ -229,7 +225,7 @@ export default function Home() {
             manusnus · computer-use agent
           </span>
           <span className="eyebrow">
-            powered by Cerebras Llama 4 Scout · E2B Desktop
+            powered by Cerebras · E2B Desktop
           </span>
         </div>
       </footer>
