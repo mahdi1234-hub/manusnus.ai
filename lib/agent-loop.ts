@@ -226,15 +226,18 @@ function isVisionUnsupportedError(err: unknown): boolean {
   const msg = (e?.message ?? "").toLowerCase() || String(err).toLowerCase();
   // Providers reject multimodal content with inconsistent error shapes
   // (sometimes 400 with a clear message, sometimes 422 with no body at all).
-  // If we sent an image and the server came back with any 4xx that isn't
-  // 401/403/404, assume it's a vision-content rejection and fall back.
+  // Treat a 4xx other than auth (401/403/404) and transient codes (408/425/429)
+  // as a vision-content rejection worth falling back on.
   const isClient4xx =
     typeof e?.status === "number" &&
     e.status >= 400 &&
     e.status < 500 &&
     e.status !== 401 &&
     e.status !== 403 &&
-    e.status !== 404;
+    e.status !== 404 &&
+    e.status !== 408 &&
+    e.status !== 425 &&
+    e.status !== 429;
   return (
     msg.includes("image_url") ||
     msg.includes("only 'text' content type") ||
@@ -244,6 +247,53 @@ function isVisionUnsupportedError(err: unknown): boolean {
     msg.includes("unsupported content") ||
     isClient4xx
   );
+}
+
+function isTransientError(err: unknown): boolean {
+  const e = err as { status?: number; message?: string };
+  const msg = (e?.message ?? "").toLowerCase();
+  if (typeof e?.status === "number") {
+    if (e.status === 408 || e.status === 425 || e.status === 429) return true;
+    if (e.status >= 500 && e.status < 600) return true;
+  }
+  return (
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("fetch failed")
+  );
+}
+
+function retryDelayMs(err: unknown, attempt: number): number {
+  const e = err as { headers?: Record<string, string>; message?: string };
+  const header =
+    e?.headers?.["retry-after"] || e?.headers?.["Retry-After"] || "";
+  const retryAfter = Number.parseFloat(String(header));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(retryAfter * 1000, 20_000);
+  }
+  // Exponential backoff with jitter: 1s, 2s, 4s (capped at 10s).
+  const base = Math.min(1000 * 2 ** (attempt - 1), 10_000);
+  return base + Math.floor(Math.random() * 500);
+}
+
+async function createCompletionWithRetry(
+  client: OpenAI,
+  params: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  maxAttempts = 4
+): Promise<OpenAI.Chat.Completions.ChatCompletion> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await client.chat.completions.create(params);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isTransientError(err)) throw err;
+      await new Promise((r) => setTimeout(r, retryDelayMs(err, attempt)));
+    }
+  }
+  throw lastErr;
 }
 
 function isModelNotFoundError(err: unknown): boolean {
@@ -339,7 +389,7 @@ export async function* runAgentLoop(
 
     let raw = "";
     try {
-      const completion = await llm.client.chat.completions.create({
+      const completion = await createCompletionWithRetry(llm.client, {
         model: llm.model,
         temperature: 0.1,
         max_tokens: 400,
@@ -367,6 +417,17 @@ export async function* runAgentLoop(
             `(${llm.provider}). Set CEREBRAS_MODEL to a model your Cerebras plan supports ` +
             `(e.g. "qwen-3-235b-a22b-instruct-2507" or "llama3.1-8b") or provide an ` +
             `OPENAI_API_KEY to use OpenAI for vision.`,
+        };
+        return;
+      }
+      if (isTransientError(err)) {
+        const e = err as { status?: number };
+        yield {
+          type: "error",
+          message:
+            e?.status === 429
+              ? `Cerebras rate-limited this request after ${4} retries. Wait a few seconds and try again, or upgrade your Cerebras plan.`
+              : `LLM request failed (transient): ${(err as Error).message}. Try again shortly.`,
         };
         return;
       }
